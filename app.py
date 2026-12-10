@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 from whatsapp import notify
+from ai_support import answer
 
 app = FastAPI(title="DW8 ChatBridge")
 BRANDS = ("ultraai", "xmodel", "dw8")
@@ -55,9 +56,23 @@ def send(cid: str, data: Message, background_tasks: BackgroundTasks, x_chat_toke
     with db() as c:
         authorize(c, cid, x_chat_token)
         brand = c.execute("SELECT brand FROM conversations WHERE id=?", (cid,)).fetchone()[0]
-        c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"customer",data.body))
-    background_tasks.add_task(notify, brand, cid)
+        message_id = c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"customer",data.body)).lastrowid
+    background_tasks.add_task(respond, brand, cid, message_id, data.body)
     return {"ok": True}
+
+def respond(brand, cid, message_id, question):
+    with db() as c:
+        human = c.execute("SELECT 1 FROM messages WHERE conversation=? AND sender='operator' LIMIT 1", (cid,)).fetchone()
+    result = None if human else answer(brand, question)
+    if result:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            latest = c.execute("SELECT id FROM messages WHERE conversation=? ORDER BY id DESC LIMIT 1", (cid,)).fetchone()
+            human = c.execute("SELECT 1 FROM messages WHERE conversation=? AND sender='operator' LIMIT 1", (cid,)).fetchone()
+            if not human and latest and latest[0] == message_id:
+                c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"ai",result))
+                return
+    notify(brand, cid)
 
 @app.get("/v1/conversations/{cid}/messages")
 def messages(cid: str, after: int = 0, x_chat_token: str = Header(default="")):
