@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite*
+__pycache__/
+.venv/
+.pytest_cache/
