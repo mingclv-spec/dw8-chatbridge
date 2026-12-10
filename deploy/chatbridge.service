@@ -1,0 +1,14 @@
+[Unit]
+Description=DW8 ChatBridge API
+After=network.target
+[Service]
+User=sa
+WorkingDirectory=/home/sa/dw8-chatbridge
+EnvironmentFile=/home/sa/.config/chatbridge/staging.env
+ExecStart=/home/sa/dw8-chatbridge/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8800 --no-proxy-headers
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
