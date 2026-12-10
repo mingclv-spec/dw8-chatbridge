@@ -334,7 +334,8 @@ async def security_headers(request, call_next):
     if request.url.path in ("/static/admin.html","/static/chat.html"):
         response.headers["Content-Security-Policy"]="default-src 'self'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'"
         response.headers["Cache-Control"]="no-store"
-    if request.url.path.startswith("/v1/"):
+    if request.url.path.startswith("/v1/") or request.url.path=="/health":
+        # /health must reflect the live process, never an edge copy.
         response.headers["Cache-Control"]="no-store"
     elif request.url.path.startswith("/static/") and "Cache-Control" not in response.headers:
         # Without this Cloudflare caches .js for 4 hours, so a fix to the

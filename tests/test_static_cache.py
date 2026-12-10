@@ -20,6 +20,7 @@ class StaticCacheTests(unittest.TestCase):
             # Pages and the API keep no-store.
             self.assertEqual(client.get("/chat").headers.get("cache-control"), "no-store")
             self.assertEqual(client.get("/v1/conversations/x/mode").headers.get("cache-control"), "no-store")
+            self.assertEqual(client.get("/health").headers.get("cache-control"), "no-store")
 
 if __name__ == "__main__":
     unittest.main()
