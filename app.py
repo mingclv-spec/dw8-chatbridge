@@ -92,3 +92,64 @@ def chat():
         "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self' " + origins,
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer"})
+
+
+# WhatsApp operator replies: reply <conversation-id> <message>
+import json
+import re
+from fastapi import Request
+from fastapi.responses import PlainTextResponse
+
+@app.get("/webhooks/whatsapp")
+def verify_whatsapp(request: Request):
+    q = request.query_params
+    expected = os.getenv("WA_VERIFY_TOKEN", "")
+    if not expected or q.get("hub.mode") != "subscribe" or not hmac.compare_digest(digest(expected), digest(q.get("hub.verify_token", ""))):
+        raise HTTPException(403, "Forbidden")
+    return PlainTextResponse(q.get("hub.challenge", ""))
+
+@app.post("/webhooks/whatsapp")
+async def whatsapp_reply(request: Request):
+    secret = os.getenv("WA_APP_SECRET", "")
+    operator = os.getenv("WA_OPERATOR_NUMBER", "")
+    phone_id = os.getenv("WA_PHONE_NUMBER_ID", "")
+    if not all((secret, operator, phone_id)):
+        raise HTTPException(503, "Not configured")
+    raw = await request.body()
+    if len(raw) > 1048576:
+        raise HTTPException(413, "Payload too large")
+    expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, request.headers.get("X-Hub-Signature-256", "")):
+        raise HTTPException(403, "Invalid signature")
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise HTTPException(400, "Invalid JSON")
+    if payload.get("object") != "whatsapp_business_account":
+        return {"ok": True}
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS wa_received (id TEXT PRIMARY KEY)")
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                if change.get("field") != "messages":
+                    continue
+                value = change.get("value", {})
+                if value.get("metadata", {}).get("phone_number_id") != phone_id:
+                    continue
+                for msg in value.get("messages", []):
+                    if msg.get("from") != operator or msg.get("type") != "text":
+                        continue
+                    mid = msg.get("id")
+                    body = msg.get("text", {}).get("body", "")
+                    match = re.fullmatch(r"reply\s+([0-9a-f]{32})\s+(.+)", body.strip(), re.I | re.S)
+                    if not mid or not match:
+                        continue
+                    cid, reply_body = match.group(1).lower(), match.group(2).strip()
+                    if not 1 <= len(reply_body) <= 4000:
+                        continue
+                    if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+                        continue
+                    inserted = c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,))
+                    if inserted.rowcount:
+                        c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
+    return {"ok": True}
