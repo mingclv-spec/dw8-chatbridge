@@ -1,0 +1,46 @@
+import time
+import logging
+from app import db, mode
+from whatsapp import notify
+
+log = logging.getLogger(__name__)
+DELAYS = (30, 120, 600, 1800)
+
+def process_one(now=None, deliver=notify):
+    now = int(time.time()) if now is None else now
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT id,brand,conversation,attempts FROM notification_queue WHERE state IN ('pending','sending') AND due<=? ORDER BY due,id LIMIT 1",(now,)).fetchone()
+        if not row:
+            return False
+        job,brand,cid,attempts = row
+        if mode(c,cid)[0] in ("closed","ai"):
+            c.execute("UPDATE notification_queue SET state='cancelled' WHERE id=?",(job,))
+            return True
+        if attempts>=5:
+            c.execute("UPDATE notification_queue SET state='failed' WHERE id=?",(job,))
+            return True
+        attempts+=1
+        c.execute("UPDATE notification_queue SET state='sending',attempts=?,due=? WHERE id=?",(attempts,now+120,job))
+    try:
+        ok=bool(deliver(brand,cid))
+    except Exception:
+        log.warning("Notification delivery raised an exception for job %s",job)
+        ok=False
+    state="sent" if ok else ("failed" if attempts>=5 else "pending")
+    due=now+DELAYS[min(attempts-1,len(DELAYS)-1)]
+    with db() as c:
+        c.execute("UPDATE notification_queue SET state=?,due=? WHERE id=? AND attempts=? AND state='sending'",(state,due,job,attempts))
+    if state=="failed":
+        log.warning("Notification job %s exhausted retries",job)
+    return True
+
+if __name__=="__main__":
+    logging.basicConfig(level=logging.INFO)
+    while True:
+        try:
+            if not process_one():
+                time.sleep(2)
+        except Exception:
+            log.exception("Notification worker error")
+            time.sleep(5)
