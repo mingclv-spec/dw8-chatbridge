@@ -7,11 +7,18 @@
  $("body").placeholder = zh ? "请输入消息" : "Type your message";
  $("close").onclick = () => parent.postMessage("chatbridge-close","*");
  let session, cursor=0, busy=false;
+ const storageKey="chatbridge-session:"+brand;
+ try {
+   const saved=JSON.parse(sessionStorage.getItem(storageKey)||"null");
+   if(saved && /^[0-9a-f]{32}$/.test(saved.id) && typeof saved.token==="string") session=saved;
+ } catch {}
+ function save(){try{sessionStorage.setItem(storageKey,JSON.stringify(session));}catch{}}
+ function reset(){session=undefined;cursor=0; $("messages").replaceChildren();try{sessionStorage.removeItem(storageKey);}catch{}}
  async function request(path, body) {
    const headers={"Content-Type":"application/json"};
    if(session) headers["X-Chat-Token"]=session.token;
    const r=await fetch(path,{method:body===undefined?"GET":"POST",headers,body:body===undefined?undefined:JSON.stringify(body),cache:"no-store"});
-   if(!r.ok) throw Error("Request failed");
+   if(!r.ok){const error=Error("Request failed");error.status=r.status;throw error;}
    return r.json();
  }
  async function poll(){
@@ -25,17 +32,18 @@
      }
      if(rows.length) $("messages").scrollTop=$("messages").scrollHeight;
      $("status").textContent="";
-   } catch { $("status").textContent=zh?"连接失败，正在重试":"Connection interrupted; retrying"; }
+   } catch (error) { if(error.status===404) reset(); $("status").textContent=zh?"连接失败，正在重试":"Connection interrupted; retrying"; }
    finally {busy=false;}
  }
  document.querySelector("form").onsubmit=async e=>{
    e.preventDefault();$("send").disabled=true;
    try {
-     if(!session) session=await request("/v1/conversations",{brand});
+     if(!session){session=await request("/v1/conversations",{brand});save();}
      await request("/v1/conversations/"+session.id+"/messages",{body:$("body").value});
      $("body").value="";await poll();
    } catch {$("status").textContent=zh?"发送失败，请重试":"Send failed; please retry";}
    finally {$("send").disabled=false;}
  };
+ poll();
  setInterval(poll,2500);
 })();
