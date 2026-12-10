@@ -26,6 +26,29 @@ class AISupportTests(unittest.TestCase):
             response.json.return_value = {"choices":[{"message":{"content":"HANDOFF"}}]}
             self.assertIsNone(answer("xmodel","Hello"))
 
+    def test_plain_text(self):
+        from ai_support import plain_text
+        cases = {
+            "The Mac mini M6 is **A$135 per month, excluding GST**.": "The Mac mini M6 is A$135 per month, excluding GST.",
+            "A·01 每月 **¥600**，另加 __10%__ 服务费。": "A·01 每月 ¥600，另加 10% 服务费。",
+            "Use `xmodel.cc` or *the* site.": "Use xmodel.cc or the site.",
+            "## Prices\n- A·01: ¥600": "Prices\n- A·01: ¥600",
+            "See [Terms](https://xmodel.cc/terms.html).": "See Terms (https://xmodel.cc/terms.html).",
+            "2 * 3 = 6 and file_name stays": "2 * 3 = 6 and file_name stays",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(plain_text(raw), expected, raw)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "CHATBRIDGE_AI_KEY":"test", "CHATBRIDGE_AI_MODEL":"m",
+            "CHATBRIDGE_KNOWLEDGE_DIR":tmp, "CHATBRIDGE_DB":tmp+"/test.db"
+        }), patch("ai_support.httpx.post") as post:
+            Path(tmp,"ultraai.txt").write_text("facts", encoding="utf-8")
+            response = Mock()
+            response.json.return_value = {"choices":[{"message":{"content":"It is **A$135**."}}]}
+            post.return_value = response
+            self.assertEqual(answer("ultraai","Price?"), "It is A$135.")
+            self.assertIn("plain text only", post.call_args.kwargs["json"]["messages"][0]["content"])
+
     def test_provider_endpoint(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "CHATBRIDGE_AI_KEY":"test", "CHATBRIDGE_AI_MODEL":"test-model",
