@@ -26,6 +26,7 @@ def db():
         conn.execute("CREATE TABLE IF NOT EXISTS rate_limits (scope TEXT, bucket INTEGER, count INTEGER NOT NULL, PRIMARY KEY(scope,bucket))")
         conn.execute("CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation,id)")
         conn.execute("CREATE TABLE IF NOT EXISTS notification_queue (id INTEGER PRIMARY KEY, brand TEXT NOT NULL, conversation TEXT NOT NULL REFERENCES conversations(id), attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending')")
+        conn.execute("CREATE TABLE IF NOT EXISTS operator_audit (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, previous_mode TEXT NOT NULL, new_mode TEXT NOT NULL, created_at INTEGER NOT NULL)")
         yield conn
         conn.commit()
     finally:
@@ -79,7 +80,10 @@ def mode(c, cid):
     human = c.execute("SELECT 1 FROM messages WHERE conversation=? AND sender='operator' LIMIT 1", (cid,)).fetchone()
     return ("human" if human else "ai", 0)
 
-def set_mode(c, cid, value):
+def set_mode(c, cid, value, actor=None, action="mode_change"):
+    previous = mode(c,cid)[0]
+    if actor:
+        c.execute("INSERT INTO operator_audit(conversation,actor,action,previous_mode,new_mode,created_at) VALUES (?,?,?,?,?,?)",(cid,actor,action,previous,value,int(time.time())))
     c.execute("INSERT INTO chat_modes VALUES (?,?,1) ON CONFLICT(conversation) DO UPDATE SET mode=excluded.mode,revision=chat_modes.revision+1", (cid,value))
 
 def respond(brand, cid, message_id, question):
@@ -116,7 +120,7 @@ def change_mode(cid: str, data: ModeChange, x_operator_token: str = Header(defau
         c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
             raise HTTPException(404,"Conversation not found")
-        set_mode(c,cid,data.mode)
+        set_mode(c,cid,data.mode,"dashboard")
     return {"mode":data.mode}
 
 @app.get("/v1/conversations/{cid}/mode")
@@ -143,7 +147,7 @@ def reply(cid: str, data: Message, x_operator_token: str = Header(default="")):
             raise HTTPException(404,"Conversation not found")
         if mode(c,cid)[0] == "closed":
             raise HTTPException(409,"Conversation closed")
-        set_mode(c,cid,"human")
+        set_mode(c,cid,"human","dashboard","reply")
         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"operator",data.body))
     return {"ok":True}
 
@@ -219,7 +223,7 @@ async def whatsapp_reply(request: Request):
                         action, cid = command.group(1).lower(), command.group(2).lower()
                         if c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
                             if c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,)).rowcount:
-                                set_mode(c,cid,{"takeover":"human","ai":"ai","close":"closed"}[action])
+                                set_mode(c,cid,{"takeover":"human","ai":"ai","close":"closed"}[action],"whatsapp",action)
                         continue
                     match = re.fullmatch(r"reply\s+([0-9a-f]{32})\s+(.+)", body.strip(), re.I | re.S)
                     if not mid or not match:
@@ -233,7 +237,7 @@ async def whatsapp_reply(request: Request):
                         continue
                     inserted = c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,))
                     if inserted.rowcount:
-                        set_mode(c,cid,"human")
+                        set_mode(c,cid,"human","whatsapp","reply")
                         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
     return {"ok": True}
 
@@ -307,3 +311,13 @@ async def security_headers(request, call_next):
     if request.url.path.startswith("/v1/"):
         response.headers["Cache-Control"]="no-store"
     return response
+
+
+@app.get("/v1/operator/{cid}/audit")
+def operator_audit(cid: str, before: int=0, x_operator_token: str=Header(default="")):
+    require_operator(x_operator_token)
+    with db() as c:
+        if not c.execute("SELECT 1 FROM conversations WHERE id=?",(cid,)).fetchone():
+            raise HTTPException(404,"Conversation not found")
+        rows=c.execute("SELECT id,actor,action,previous_mode,new_mode,created_at FROM operator_audit WHERE conversation=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT 101",(cid,before,before)).fetchall()
+    return {"items":[dict(zip(("id","actor","action","previous_mode","new_mode","created_at"),r)) for r in rows[:100]],"more":len(rows)>100}
