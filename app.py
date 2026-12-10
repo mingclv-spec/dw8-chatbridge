@@ -4,9 +4,11 @@ import hashlib
 import hmac
 import sqlite3
 from contextlib import contextmanager
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks
 from pydantic import BaseModel, Field
 from typing import Literal
+
+from whatsapp import notify
 
 app = FastAPI(title="DW8 ChatBridge")
 BRANDS = ("ultraai", "xmodel", "dw8")
@@ -49,10 +51,12 @@ def start(data: Start):
     return {"id": cid, "token": token}
 
 @app.post("/v1/conversations/{cid}/messages", status_code=201)
-def send(cid: str, data: Message, x_chat_token: str = Header(default="")):
+def send(cid: str, data: Message, background_tasks: BackgroundTasks, x_chat_token: str = Header(default="")):
     with db() as c:
         authorize(c, cid, x_chat_token)
+        brand = c.execute("SELECT brand FROM conversations WHERE id=?", (cid,)).fetchone()[0]
         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"customer",data.body))
+    background_tasks.add_task(notify, brand, cid)
     return {"ok": True}
 
 @app.get("/v1/conversations/{cid}/messages")
