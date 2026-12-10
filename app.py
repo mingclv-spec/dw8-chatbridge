@@ -189,9 +189,11 @@ async def whatsapp_reply(request: Request):
     phone_id = os.getenv("WA_PHONE_NUMBER_ID", "")
     if not all((secret, operator, phone_id)):
         raise HTTPException(503, "Not configured")
-    raw = await request.body()
-    if len(raw) > 1048576:
-        raise HTTPException(413, "Payload too large")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw)+len(chunk)>1048576:
+            raise HTTPException(413, "Payload too large")
+        raw.extend(chunk)
     expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, request.headers.get("X-Hub-Signature-256", "")):
         raise HTTPException(403, "Invalid signature")
@@ -308,6 +310,9 @@ async def security_headers(request, call_next):
             return JSONResponse({"detail":"Forbidden"},status_code=403,headers={"Cache-Control":"no-store"})
     response=await call_next(request)
     response.headers["X-Content-Type-Options"]="nosniff"
+    if request.url.path in ("/static/admin.html","/static/chat.html"):
+        response.headers["Content-Security-Policy"]="default-src 'self'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'"
+        response.headers["Cache-Control"]="no-store"
     if request.url.path.startswith("/v1/"):
         response.headers["Cache-Control"]="no-store"
     return response
