@@ -21,6 +21,12 @@ def answer(brand, question):
             knowledge = f.read(24001)
         if not knowledge.strip() or len(knowledge) > 24000:
             return None
+        # Reserve before sending; count UTF-8 bytes conservatively plus output and framing.
+        from app import db
+        from ai_budget import reserve
+        with db() as c:
+            if not reserve(c, brand, len(knowledge.encode("utf-8"))+len(question.encode("utf-8"))+2048):
+                return None
         response = httpx.post("https://api.openai.com/v1/chat/completions",
             headers={"Authorization": "Bearer " + key},
             json={"model": model, "messages": [
