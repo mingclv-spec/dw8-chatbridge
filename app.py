@@ -3,15 +3,16 @@ import secrets
 import hashlib
 import hmac
 import sqlite3
+import time
 from contextlib import contextmanager
-from fastapi import FastAPI, HTTPException, Header, BackgroundTasks
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Request
 from pydantic import BaseModel, Field
 from typing import Literal
 
 from whatsapp import notify
 from ai_support import answer
 
-app = FastAPI(title="DW8 ChatBridge")
+app = FastAPI(title="DW8 ChatBridge", docs_url=None, redoc_url=None, openapi_url=None)
 BRANDS = ("ultraai", "xmodel", "dw8")
 
 @contextmanager
@@ -22,6 +23,8 @@ def db():
         conn.execute("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, brand TEXT NOT NULL, token_hash TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL REFERENCES conversations(id), sender TEXT NOT NULL, body TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS chat_modes (conversation TEXT PRIMARY KEY REFERENCES conversations(id), mode TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("CREATE TABLE IF NOT EXISTS rate_limits (scope TEXT, bucket INTEGER, count INTEGER NOT NULL, PRIMARY KEY(scope,bucket))")
+        conn.execute("CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation,id)")
         yield conn
         conn.commit()
     finally:
@@ -46,7 +49,8 @@ def health():
     return {"ok": True}
 
 @app.post("/v1/conversations", status_code=201)
-def start(data: Start):
+def start(data: Start, request: Request):
+    limit("start:"+digest(request.client.host if request.client else "unknown"), 10, 60)
     cid, token = secrets.token_hex(16), secrets.token_urlsafe(32)
     with db() as c:
         c.execute("INSERT INTO conversations VALUES (?,?,?)", (cid, data.brand, digest(token)))
@@ -56,6 +60,9 @@ def start(data: Start):
 def send(cid: str, data: Message, background_tasks: BackgroundTasks, x_chat_token: str = Header(default="")):
     with db() as c:
         authorize(c, cid, x_chat_token)
+    limit("send:"+cid, 12, 60)
+    limit("global-send", 120, 60)
+    with db() as c:
         c.execute("BEGIN IMMEDIATE")
         if mode(c, cid)[0] == "closed":
             raise HTTPException(409, "Conversation closed")
@@ -187,6 +194,8 @@ async def whatsapp_reply(request: Request):
         payload = json.loads(raw)
     except ValueError:
         raise HTTPException(400, "Invalid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Invalid payload")
     if payload.get("object") != "whatsapp_business_account":
         return {"ok": True}
     with db() as c:
@@ -268,3 +277,22 @@ def operator_history(cid: str, before: int=0, x_operator_token: str=Header(defau
         rows=c.execute("SELECT id,sender,body FROM messages WHERE conversation=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT 101",(cid,before,before)).fetchall()
     return {"brand":row[0],"mode":state,"more":len(rows)>100,
             "messages":[{"id":r[0],"sender":r[1],"body":r[2]} for r in reversed(rows[:100])]}
+
+
+def limit(scope, maximum, seconds):
+    bucket = int(time.time()) // seconds
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM rate_limits WHERE bucket<?",(bucket-2,))
+        c.execute("INSERT INTO rate_limits VALUES (?,?,1) ON CONFLICT(scope,bucket) DO UPDATE SET count=count+1",(scope,bucket))
+        count=c.execute("SELECT count FROM rate_limits WHERE scope=? AND bucket=?",(scope,bucket)).fetchone()[0]
+    if count>maximum:
+        raise HTTPException(429,"Too many requests",headers={"Retry-After":str(seconds)})
+
+@app.middleware("http")
+async def security_headers(request, call_next):
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    if request.url.path.startswith("/v1/"):
+        response.headers["Cache-Control"]="no-store"
+    return response
