@@ -21,6 +21,7 @@ def db():
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, brand TEXT NOT NULL, token_hash TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL REFERENCES conversations(id), sender TEXT NOT NULL, body TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS chat_modes (conversation TEXT PRIMARY KEY REFERENCES conversations(id), mode TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0)")
         yield conn
         conn.commit()
     finally:
@@ -55,24 +56,66 @@ def start(data: Start):
 def send(cid: str, data: Message, background_tasks: BackgroundTasks, x_chat_token: str = Header(default="")):
     with db() as c:
         authorize(c, cid, x_chat_token)
+        c.execute("BEGIN IMMEDIATE")
+        if mode(c, cid)[0] == "closed":
+            raise HTTPException(409, "Conversation closed")
         brand = c.execute("SELECT brand FROM conversations WHERE id=?", (cid,)).fetchone()[0]
         message_id = c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"customer",data.body)).lastrowid
     background_tasks.add_task(respond, brand, cid, message_id, data.body)
     return {"ok": True}
 
+def mode(c, cid):
+    row = c.execute("SELECT mode,revision FROM chat_modes WHERE conversation=?", (cid,)).fetchone()
+    if row:
+        return row
+    human = c.execute("SELECT 1 FROM messages WHERE conversation=? AND sender='operator' LIMIT 1", (cid,)).fetchone()
+    return ("human" if human else "ai", 0)
+
+def set_mode(c, cid, value):
+    c.execute("INSERT INTO chat_modes VALUES (?,?,1) ON CONFLICT(conversation) DO UPDATE SET mode=excluded.mode,revision=chat_modes.revision+1", (cid,value))
+
 def respond(brand, cid, message_id, question):
     with db() as c:
-        human = c.execute("SELECT 1 FROM messages WHERE conversation=? AND sender='operator' LIMIT 1", (cid,)).fetchone()
-    result = None if human else answer(brand, question)
-    if result:
-        with db() as c:
-            c.execute("BEGIN IMMEDIATE")
-            latest = c.execute("SELECT id FROM messages WHERE conversation=? ORDER BY id DESC LIMIT 1", (cid,)).fetchone()
-            human = c.execute("SELECT 1 FROM messages WHERE conversation=? AND sender='operator' LIMIT 1", (cid,)).fetchone()
-            if not human and latest and latest[0] == message_id:
-                c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"ai",result))
-                return
-    notify(brand, cid)
+        initial = mode(c,cid)
+    if initial[0] == "closed":
+        return
+    result = answer(brand, question) if initial[0] == "ai" else None
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        current = mode(c,cid)
+        if current != initial or current[0] == "closed":
+            return
+        latest = c.execute("SELECT id FROM messages WHERE conversation=? ORDER BY id DESC LIMIT 1", (cid,)).fetchone()
+        if not latest or latest[0] != message_id:
+            return
+        if result:
+            c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"ai",result))
+            return
+        if current[0] == "ai":
+            set_mode(c,cid,"waiting")
+            c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"system","已请求人工客服。" if brand=="xmodel" else "Human support requested."))
+    notify(brand,cid)
+
+class ModeChange(BaseModel):
+    mode: Literal["ai","waiting","human","closed"]
+
+@app.post("/v1/operator/{cid}/mode")
+def change_mode(cid: str, data: ModeChange, x_operator_token: str = Header(default="")):
+    expected = os.environ.get("CHATBRIDGE_OPERATOR_TOKEN","")
+    if len(expected)<32 or not hmac.compare_digest(digest(expected),digest(x_operator_token)):
+        raise HTTPException(403,"Forbidden")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+            raise HTTPException(404,"Conversation not found")
+        set_mode(c,cid,data.mode)
+    return {"mode":data.mode}
+
+@app.get("/v1/conversations/{cid}/mode")
+def customer_mode(cid: str, x_chat_token: str = Header(default="")):
+    with db() as c:
+        authorize(c,cid,x_chat_token)
+        return {"mode":mode(c,cid)[0]}
 
 @app.get("/v1/conversations/{cid}/messages")
 def messages(cid: str, after: int = 0, x_chat_token: str = Header(default="")):
@@ -87,8 +130,12 @@ def reply(cid: str, data: Message, x_operator_token: str = Header(default="")):
     if len(expected)<32 or not hmac.compare_digest(digest(expected),digest(x_operator_token)):
         raise HTTPException(403,"Forbidden")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
             raise HTTPException(404,"Conversation not found")
+        if mode(c,cid)[0] == "closed":
+            raise HTTPException(409,"Conversation closed")
+        set_mode(c,cid,"human")
         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"operator",data.body))
     return {"ok":True}
 
@@ -144,6 +191,7 @@ async def whatsapp_reply(request: Request):
         return {"ok": True}
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS wa_received (id TEXT PRIMARY KEY)")
+        c.execute("BEGIN IMMEDIATE")
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
                 if change.get("field") != "messages":
@@ -156,6 +204,13 @@ async def whatsapp_reply(request: Request):
                         continue
                     mid = msg.get("id")
                     body = msg.get("text", {}).get("body", "")
+                    command = re.fullmatch(r"(takeover|ai|close)\s+([0-9a-f]{32})", body.strip(), re.I)
+                    if mid and command:
+                        action, cid = command.group(1).lower(), command.group(2).lower()
+                        if c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+                            if c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,)).rowcount:
+                                set_mode(c,cid,{"takeover":"human","ai":"ai","close":"closed"}[action])
+                        continue
                     match = re.fullmatch(r"reply\s+([0-9a-f]{32})\s+(.+)", body.strip(), re.I | re.S)
                     if not mid or not match:
                         continue
@@ -164,7 +219,10 @@ async def whatsapp_reply(request: Request):
                         continue
                     if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
                         continue
+                    if mode(c,cid)[0] == "closed":
+                        continue
                     inserted = c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,))
                     if inserted.rowcount:
+                        set_mode(c,cid,"human")
                         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
     return {"ok": True}
