@@ -336,6 +336,11 @@ async def security_headers(request, call_next):
         response.headers["Cache-Control"]="no-store"
     if request.url.path.startswith("/v1/"):
         response.headers["Cache-Control"]="no-store"
+    elif request.url.path.startswith("/static/") and "Cache-Control" not in response.headers:
+        # Without this Cloudflare caches .js for 4 hours, so a fix to the
+        # chat or admin script stays invisible for up to 4 hours. no-cache
+        # still allows reuse after an ETag revalidation (a cheap 304).
+        response.headers["Cache-Control"]="no-cache"
     return response
 
 
