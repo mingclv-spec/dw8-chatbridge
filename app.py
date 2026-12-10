@@ -2,6 +2,7 @@ import os
 import secrets
 import hashlib
 import hmac
+import ipaddress
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -46,13 +47,33 @@ def authorize(conn, cid, token):
     if not row or not hmac.compare_digest(row[0], digest(token or "")):
         raise HTTPException(404, "Conversation not found")
 
+def client_ip(request):
+    """The address rate limits are keyed on.
+
+    Behind the Cloudflare tunnel every request arrives from cloudflared on
+    loopback, so without this all visitors share one bucket. Cloudflare's edge
+    sets CF-Connecting-IP to the visitor's address and cloudflared forwards it.
+    The header is honoured only when CHATBRIDGE_TRUST_CF_HEADER=1 and the
+    connection itself came from loopback (cloudflared on this host); anyone
+    connecting directly cannot choose their own bucket. Malformed values are
+    ignored. uvicorn keeps --no-proxy-headers, so X-Forwarded-For is never used.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if os.getenv("CHATBRIDGE_TRUST_CF_HEADER", "") != "1" or peer not in ("127.0.0.1", "::1"):
+        return peer
+    supplied = request.headers.get("CF-Connecting-IP", "").strip()
+    try:
+        return str(ipaddress.ip_address(supplied))
+    except ValueError:
+        return peer
+
 @app.get("/health")
 def health():
     return {"ok": True}
 
 @app.post("/v1/conversations", status_code=201)
 def start(data: Start, request: Request):
-    limit("start:"+digest(request.client.host if request.client else "unknown"), 10, 60)
+    limit("start:"+digest(client_ip(request)), 10, 60)
     cid, token = secrets.token_hex(16), secrets.token_urlsafe(32)
     with db() as c:
         c.execute("INSERT INTO conversations VALUES (?,?,?)", (cid, data.brand, digest(token)))
@@ -304,7 +325,7 @@ async def security_headers(request, call_next):
         if len(expected)<32 or not hmac.compare_digest(digest(expected),digest(supplied)):
             from fastapi.responses import JSONResponse
             try:
-                limit("operator-fail:"+digest(request.client.host if request.client else "unknown"), 10, 60)
+                limit("operator-fail:"+digest(client_ip(request)), 10, 60)
             except HTTPException as exc:
                 return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={"Retry-After":"60","Cache-Control":"no-store"})
             return JSONResponse({"detail":"Forbidden"},status_code=403,headers={"Cache-Control":"no-store"})
