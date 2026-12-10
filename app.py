@@ -226,3 +226,45 @@ async def whatsapp_reply(request: Request):
                         set_mode(c,cid,"human")
                         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
     return {"ok": True}
+
+
+def require_operator(token):
+    expected = os.getenv("CHATBRIDGE_OPERATOR_TOKEN","")
+    if len(expected)<32 or not hmac.compare_digest(digest(expected),digest(token)):
+        raise HTTPException(403,"Forbidden")
+
+@app.get("/admin")
+def admin_page():
+    return FileResponse(STATIC / "admin.html", headers={
+        "Cache-Control":"no-store", "Referrer-Policy":"no-referrer",
+        "Content-Security-Policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"})
+
+@app.get("/v1/operator/conversations")
+def operator_list(brand: str="", mode: str="", offset: int=0, x_operator_token: str=Header(default="")):
+    require_operator(x_operator_token)
+    if offset<0 or brand not in ("", *BRANDS) or mode not in ("","ai","waiting","human","closed"):
+        raise HTTPException(400,"Invalid filter")
+    query = """WITH listing AS (
+        SELECT c.id,c.brand,COALESCE(s.mode,CASE WHEN EXISTS
+        (SELECT 1 FROM messages m WHERE m.conversation=c.id AND m.sender='operator')
+        THEN 'human' ELSE 'ai' END) AS mode,
+        COALESCE((SELECT MAX(id) FROM messages WHERE conversation=c.id),0) AS latest
+        FROM conversations c LEFT JOIN chat_modes s ON s.conversation=c.id)
+        SELECT id,brand,mode FROM listing WHERE (?='' OR brand=?) AND (?='' OR mode=?)
+        ORDER BY latest DESC,id LIMIT 51 OFFSET ?"""
+    with db() as c:
+        rows=c.execute(query,(brand,brand,mode,mode,offset)).fetchall()
+        waiting=c.execute("SELECT COUNT(*) FROM chat_modes WHERE mode='waiting'").fetchone()[0]
+    return {"items":[{"id":r[0],"brand":r[1],"mode":r[2]} for r in rows[:50]],"more":len(rows)>50,"waiting":waiting}
+
+@app.get("/v1/operator/{cid}/history")
+def operator_history(cid: str, before: int=0, x_operator_token: str=Header(default="")):
+    require_operator(x_operator_token)
+    with db() as c:
+        row=c.execute("SELECT brand FROM conversations WHERE id=?",(cid,)).fetchone()
+        if not row:
+            raise HTTPException(404,"Conversation not found")
+        state=mode(c,cid)[0]
+        rows=c.execute("SELECT id,sender,body FROM messages WHERE conversation=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT 101",(cid,before,before)).fetchall()
+    return {"brand":row[0],"mode":state,"more":len(rows)>100,
+            "messages":[{"id":r[0],"sender":r[1],"body":r[2]} for r in reversed(rows[:100])]}
