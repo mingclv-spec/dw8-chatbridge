@@ -25,6 +25,7 @@ def db():
         conn.execute("CREATE TABLE IF NOT EXISTS chat_modes (conversation TEXT PRIMARY KEY REFERENCES conversations(id), mode TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0)")
         conn.execute("CREATE TABLE IF NOT EXISTS rate_limits (scope TEXT, bucket INTEGER, count INTEGER NOT NULL, PRIMARY KEY(scope,bucket))")
         conn.execute("CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation,id)")
+        conn.execute("CREATE TABLE IF NOT EXISTS notification_queue (id INTEGER PRIMARY KEY, brand TEXT NOT NULL, conversation TEXT NOT NULL REFERENCES conversations(id), attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending')")
         yield conn
         conn.commit()
     finally:
@@ -101,7 +102,7 @@ def respond(brand, cid, message_id, question):
         if current[0] == "ai":
             set_mode(c,cid,"waiting")
             c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"system","已请求人工客服。" if brand=="xmodel" else "Human support requested."))
-    notify(brand,cid)
+        c.execute("INSERT INTO notification_queue(brand,conversation,due) VALUES (?,?,?)",(brand,cid,int(time.time())))
 
 class ModeChange(BaseModel):
     mode: Literal["ai","waiting","human","closed"]
