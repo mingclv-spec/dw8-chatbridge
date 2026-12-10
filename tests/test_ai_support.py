@@ -9,7 +9,10 @@ class AISupportTests(unittest.TestCase):
     def test_grounding_and_fallback(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "CHATBRIDGE_AI_KEY":"test", "CHATBRIDGE_AI_MODEL":"test-model",
-            "CHATBRIDGE_KNOWLEDGE_DIR":tmp
+            "CHATBRIDGE_KNOWLEDGE_DIR":tmp,
+            # answer() reserves AI budget through app.db(); without this the
+            # test wrote chatbridge.db into the working directory (the checkout).
+            "CHATBRIDGE_DB":tmp+"/test.db"
         }), patch("ai_support.httpx.post") as post:
             Path(tmp,"xmodel.txt").write_text("Chinese support", encoding="utf-8")
             response = Mock()
