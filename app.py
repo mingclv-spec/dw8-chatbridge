@@ -321,3 +321,13 @@ def operator_audit(cid: str, before: int=0, x_operator_token: str=Header(default
             raise HTTPException(404,"Conversation not found")
         rows=c.execute("SELECT id,actor,action,previous_mode,new_mode,created_at FROM operator_audit WHERE conversation=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT 101",(cid,before,before)).fetchall()
     return {"items":[dict(zip(("id","actor","action","previous_mode","new_mode","created_at"),r)) for r in rows[:100]],"more":len(rows)>100}
+
+
+@app.get("/v1/operator/ai-usage")
+def ai_usage(x_operator_token: str=Header(default="")):
+    require_operator(x_operator_token)
+    day=int(time.time())//86400
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS ai_usage (day INTEGER, brand TEXT, requests INTEGER NOT NULL, reserved_tokens INTEGER NOT NULL, PRIMARY KEY(day,brand))")
+        rows=c.execute("SELECT brand,requests,reserved_tokens FROM ai_usage WHERE day=?",(day,)).fetchall()
+    return {"utc_day":day,"items":[dict(zip(("brand","requests","reserved_tokens"),r)) for r in rows],"request_limit":os.getenv("CHATBRIDGE_AI_DAILY_REQUESTS","100"),"token_limit":os.getenv("CHATBRIDGE_AI_DAILY_TOKENS","500000")}
