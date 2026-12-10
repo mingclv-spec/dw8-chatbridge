@@ -72,3 +72,19 @@ def reply(cid: str, data: Message, x_operator_token: str = Header(default="")):
             raise HTTPException(404,"Conversation not found")
         c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"operator",data.body))
     return {"ok":True}
+
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
+STATIC = Path(__file__).resolve().parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+@app.get("/chat")
+def chat():
+    origins = os.environ.get("CHATBRIDGE_FRAME_ORIGINS",
+        "https://ultraai.dw8solutions.com.au https://xmodel.cc https://dw8solutions.com.au")
+    return FileResponse(STATIC / "chat.html", headers={
+        "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self' " + origins,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer"})
