@@ -291,6 +291,16 @@ def limit(scope, maximum, seconds):
 
 @app.middleware("http")
 async def security_headers(request, call_next):
+    if request.url.path.startswith("/v1/operator/"):
+        expected = os.getenv("CHATBRIDGE_OPERATOR_TOKEN","")
+        supplied = request.headers.get("X-Operator-Token","")
+        if len(expected)<32 or not hmac.compare_digest(digest(expected),digest(supplied)):
+            from fastapi.responses import JSONResponse
+            try:
+                limit("operator-fail:"+digest(request.client.host if request.client else "unknown"), 10, 60)
+            except HTTPException as exc:
+                return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={"Retry-After":"60","Cache-Control":"no-store"})
+            return JSONResponse({"detail":"Forbidden"},status_code=403,headers={"Cache-Control":"no-store"})
     response=await call_next(request)
     response.headers["X-Content-Type-Options"]="nosniff"
     if request.url.path.startswith("/v1/"):
