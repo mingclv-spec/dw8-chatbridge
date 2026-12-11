@@ -6,6 +6,13 @@ from app import db, set_mode
 from notification_worker import process_one
 
 class NotificationTests(unittest.TestCase):
+    def test_worker_uses_the_configured_channel(self):
+        # The queue must go through notifier, not straight to WhatsApp: the
+        # WhatsApp sender returns False whenever its Meta credentials are
+        # blank, which silently parks every alert as a retry.
+        import notifier
+        from notification_worker import process_one
+        self.assertIs(process_one.__defaults__[-1], notifier.notify)
     def test_retry(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{"CHATBRIDGE_DB":tmp+"/test.db"}):
             with db() as c:

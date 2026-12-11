@@ -1,3 +1,4 @@
+import logging
 import os
 from telegram import notify as telegram_notify
 from whatsapp import notify as whatsapp_notify
@@ -5,6 +6,7 @@ from whatsapp import notify as whatsapp_notify
 # Both senders take (brand, conversation id) and return True when delivered,
 # so the notification queue does not need to know which channel is in use.
 SENDERS = {"telegram": telegram_notify, "whatsapp": whatsapp_notify}
+log = logging.getLogger(__name__)
 
 def notify(brand: str, cid: str) -> bool:
     """Send the operator alert over the configured channel.
@@ -17,4 +19,8 @@ def notify(brand: str, cid: str) -> bool:
     channel = os.getenv("CHATBRIDGE_ALERT_CHANNEL", "").strip().lower()
     if not channel:
         channel = "telegram" if os.getenv("TELEGRAM_BOT_TOKEN", "").strip() else "whatsapp"
-    return SENDERS.get(channel, lambda *_: False)(brand, cid)
+    sender = SENDERS.get(channel)
+    if sender is None:
+        log.warning("Unknown alert channel %r; check CHATBRIDGE_ALERT_CHANNEL", channel)
+        return False
+    return sender(brand, cid)

@@ -1,7 +1,7 @@
 import time
 import logging
 from app import db, mode
-from whatsapp import notify
+from notifier import notify
 
 log = logging.getLogger(__name__)
 DELAYS = (30, 120, 600, 1800)
