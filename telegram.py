@@ -1,6 +1,9 @@
+import logging
 import os
 import re
 import httpx
+
+log = logging.getLogger(__name__)
 
 def _send(text: str) -> bool:
     """Post one plain-text message to the operator chat."""
@@ -13,8 +16,14 @@ def _send(text: str) -> bool:
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat, "text": text, "disable_web_page_preview": True},
             timeout=10)
-        return response.is_success
-    except httpx.HTTPError:
+        if response.is_success:
+            return True
+        # A silent False only shows up as a retry; say why once per attempt so
+        # an expired token or a wrong chat id is visible in the journal.
+        log.warning("Telegram rejected the alert: HTTP %s", response.status_code)
+        return False
+    except httpx.HTTPError as exc:
+        log.warning("Telegram alert failed: %s", type(exc).__name__)
         return False
 
 def notify(brand: str, cid: str) -> bool:

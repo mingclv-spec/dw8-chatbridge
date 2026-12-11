@@ -21,8 +21,13 @@ class TelegramTests(unittest.TestCase):
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "not-a-chat"}), patch("telegram.httpx.post") as post:
             self.assertFalse(notify("xmodel", "3f9a" + "0" * 28))
             post.assert_not_called()
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "42"}), patch("telegram.httpx.post", side_effect=__import__("httpx").HTTPError("down")):
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "12345"}), patch("telegram.httpx.post", side_effect=__import__("httpx").HTTPError("down")) as post:
             self.assertFalse(notify("xmodel", "3f9a" + "0" * 28))
+            self.assertTrue(post.called)
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "12345"}), patch("telegram.httpx.post") as post, self.assertLogs("telegram", level="WARNING") as logs:
+            post.return_value = Mock(is_success=False, status_code=401)
+            self.assertFalse(notify("xmodel", "3f9a" + "0" * 28))
+            self.assertIn("401", logs.output[0])
         with patch.dict(os.environ, {"CHATBRIDGE_ALERT_CHANNEL": "whatsapp", "WA_ACCESS_TOKEN": "t", "WA_PHONE_NUMBER_ID": "1", "WA_OPERATOR_NUMBER": "2", "WA_GRAPH_VERSION": "v20.0", "WA_ALERT_TEMPLATE": "x"}), patch("whatsapp.httpx.post") as post:
             post.return_value = Mock(is_success=True)
             from notifier import notify as channel_notify
