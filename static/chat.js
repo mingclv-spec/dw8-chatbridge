@@ -13,7 +13,14 @@
    if(saved && /^[0-9a-f]{32}$/.test(saved.id) && typeof saved.token==="string") session=saved;
  } catch {}
  function save(){try{sessionStorage.setItem(storageKey,JSON.stringify(session));}catch{}}
- function reset(){session=undefined;cursor=0; $("messages").replaceChildren();try{sessionStorage.removeItem(storageKey);}catch{}}
+ function showRef(){
+   // The alert names the conversation; showing the same id here is how the
+   // operator (or a customer reading a ticket) matches the two up.
+   const el=$("ref");
+   el.textContent=session?(zh?"会话编号 ":"Reference ")+session.id.slice(0,8):"";
+   el.title=session?session.id:"";
+ }
+ function reset(){session=undefined;cursor=0; $("messages").replaceChildren();showRef();try{sessionStorage.removeItem(storageKey);}catch{}}
  async function request(path, body) {
    const headers={"Content-Type":"application/json"};
    if(session) headers["X-Chat-Token"]=session.token;
@@ -38,12 +45,13 @@
  document.querySelector("form").onsubmit=async e=>{
    e.preventDefault();$("send").disabled=true;
    try {
-     if(!session){session=await request("/v1/conversations",{brand});save();}
+     if(!session){session=await request("/v1/conversations",{brand});save();showRef();}
      await request("/v1/conversations/"+session.id+"/messages",{body:$("body").value});
      $("body").value="";await poll();
    } catch {$("status").textContent=zh?"发送失败，请重试":"Send failed; please retry";}
    finally {$("send").disabled=false;}
  };
+ showRef();
  poll();
  setInterval(poll,2500);
 })();

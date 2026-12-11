@@ -8,7 +8,7 @@ from whatsapp import notify as whatsapp_notify
 SENDERS = {"telegram": telegram_notify, "whatsapp": whatsapp_notify}
 log = logging.getLogger(__name__)
 
-def notify(brand: str, cid: str) -> bool:
+def notify(brand: str, cid: str, context: str = "") -> bool:
     """Send the operator alert over the configured channel.
 
     CHATBRIDGE_ALERT_CHANNEL picks one explicitly. With nothing set, Telegram
@@ -23,4 +23,4 @@ def notify(brand: str, cid: str) -> bool:
     if sender is None:
         log.warning("Unknown alert channel %r; check CHATBRIDGE_ALERT_CHANNEL", channel)
         return False
-    return sender(brand, cid)
+    return sender(brand, cid, context)

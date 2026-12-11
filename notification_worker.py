@@ -10,10 +10,10 @@ def process_one(now=None, deliver=notify):
     now = int(time.time()) if now is None else now
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        row = c.execute("SELECT id,brand,conversation,attempts FROM notification_queue WHERE state IN ('pending','sending') AND due<=? ORDER BY due,id LIMIT 1",(now,)).fetchone()
+        row = c.execute("SELECT id,brand,conversation,attempts,context FROM notification_queue WHERE state IN ('pending','sending') AND due<=? ORDER BY due,id LIMIT 1",(now,)).fetchone()
         if not row:
             return False
-        job,brand,cid,attempts = row
+        job,brand,cid,attempts,context = row
         if mode(c,cid)[0] in ("closed","ai"):
             c.execute("UPDATE notification_queue SET state='cancelled' WHERE id=?",(job,))
             return True
@@ -23,7 +23,7 @@ def process_one(now=None, deliver=notify):
         attempts+=1
         c.execute("UPDATE notification_queue SET state='sending',attempts=?,due=? WHERE id=?",(attempts,now+120,job))
     try:
-        ok=bool(deliver(brand,cid))
+        ok=bool(deliver(brand,cid,context))
     except Exception:
         log.warning("Notification delivery raised an exception for job %s",job)
         ok=False

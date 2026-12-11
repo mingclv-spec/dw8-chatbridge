@@ -26,14 +26,20 @@ def _send(text: str) -> bool:
         log.warning("Telegram alert failed: %s", type(exc).__name__)
         return False
 
-def notify(brand: str, cid: str) -> bool:
+def notify(brand: str, cid: str, context: str = "") -> bool:
     """Alert the operator that a customer is waiting for a human.
 
-    Metadata only: brand, conversation id and how to answer. Message contents
-    are never forwarded, same rule as the WhatsApp alert.
+    Includes the line that triggered the handoff so the operator can judge it
+    from the phone. Anything longer than 400 characters is cut, and newlines
+    are folded so the alert stays one message and the reply command below it
+    stays copyable.
     """
+    question = " ".join((context or "").split())[:400]
+    lines = [f"Customer support requested - {brand}"]
+    if question:
+        lines.append(f"Customer: {question}")
     return _send(
-        f"Customer support requested - {brand}\n"
+        "\n".join(lines) + "\n"
         f"Conversation: {cid}\n"
         f"Open https://chat.dw8solutions.com.au/admin to answer, or reply here:\n"
         f"reply {cid} <your message>")

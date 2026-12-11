@@ -16,6 +16,19 @@ class TelegramTests(unittest.TestCase):
             self.assertEqual(sent["chat_id"], "-1001234")
             self.assertIn("xmodel", sent["text"])
             self.assertIn("reply 3f9a", sent["text"])
+            self.assertNotIn("Customer:", sent["text"])
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "12345"}), patch("telegram.httpx.post") as post:
+            post.return_value = Mock(is_success=True)
+            self.assertTrue(notify("xmodel", "3f9a" + "0" * 28, "I want a\nhuman,  please"))
+            sent = post.call_args.kwargs["json"]["text"]
+            self.assertIn("Customer: I want a human, please", sent)
+            self.assertIn("reply 3f9a", sent)
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "12345"}), patch("telegram.httpx.post") as post:
+            post.return_value = Mock(is_success=True)
+            notify("dw8", "3f9a" + "0" * 28, "x" * 500)
+            sent = post.call_args.kwargs["json"]["text"]
+            self.assertIn("Customer: " + "x" * 400 + "\n", sent)
+            self.assertNotIn("x" * 401, sent)
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(notify("xmodel", "3f9a" + "0" * 28))
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "not-a-chat"}), patch("telegram.httpx.post") as post:
@@ -59,6 +72,14 @@ class TelegramTests(unittest.TestCase):
             self.assertEqual(client.get("/v1/conversations/" + cid + "/mode", headers={"X-Chat-Token": session["token"]}).json()["mode"], "human")
             audit = client.get("/v1/operator/" + cid + "/audit", headers={"X-Operator-Token": ""})
             self.assertEqual(audit.status_code, 403)
+
+    def test_queue_carries_the_customer_line(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CHATBRIDGE_DB": tmp + "/test.db"}), patch("app.answer", return_value=None), patch("app.notify"):
+            client = TestClient(app)
+            session = client.post("/v1/conversations", json={"brand": "xmodel"}).json()
+            client.post("/v1/conversations/" + session["id"] + "/messages", json={"body": "我要找人工客服"}, headers={"X-Chat-Token": session["token"]})
+            con = __import__("sqlite3").connect(tmp + "/test.db")
+            self.assertEqual([r[0] for r in con.execute("select context from notification_queue")], ["我要找人工客服"])
 
     def test_unconfigured(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CHATBRIDGE_DB": tmp + "/test.db"}, clear=False):

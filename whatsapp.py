@@ -2,9 +2,12 @@ import os
 import re
 import httpx
 
-def notify(brand: str, cid: str) -> bool:
+def notify(brand: str, cid: str, context: str = "") -> bool:
     """Send a metadata-only alert using an approved WhatsApp template.
-    Never forward customer message contents or credentials.
+
+    context is accepted but not sent: the approved template has exactly the
+    brand and conversation-id parameters, and changing that needs a new
+    template review. Never forward credentials.
     """
     token = os.getenv("WA_ACCESS_TOKEN", "")
     phone_id = os.getenv("WA_PHONE_NUMBER_ID", "")

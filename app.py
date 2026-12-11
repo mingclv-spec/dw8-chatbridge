@@ -26,7 +26,12 @@ def db():
         conn.execute("CREATE TABLE IF NOT EXISTS chat_modes (conversation TEXT PRIMARY KEY REFERENCES conversations(id), mode TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0)")
         conn.execute("CREATE TABLE IF NOT EXISTS rate_limits (scope TEXT, bucket INTEGER, count INTEGER NOT NULL, PRIMARY KEY(scope,bucket))")
         conn.execute("CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation,id)")
-        conn.execute("CREATE TABLE IF NOT EXISTS notification_queue (id INTEGER PRIMARY KEY, brand TEXT NOT NULL, conversation TEXT NOT NULL REFERENCES conversations(id), attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending')")
+        conn.execute("CREATE TABLE IF NOT EXISTS notification_queue (id INTEGER PRIMARY KEY, brand TEXT NOT NULL, conversation TEXT NOT NULL REFERENCES conversations(id), attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', context TEXT NOT NULL DEFAULT '')")
+        # Databases created before alerts carried the customer's line.
+        try:
+            conn.execute("ALTER TABLE notification_queue ADD COLUMN context TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
         conn.execute("CREATE TABLE IF NOT EXISTS operator_audit (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, previous_mode TEXT NOT NULL, new_mode TEXT NOT NULL, created_at INTEGER NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS operator_commands (id TEXT PRIMARY KEY)")
         yield conn
@@ -163,7 +168,7 @@ def respond(brand, cid, message_id, question):
         if current[0] == "ai":
             set_mode(c,cid,"waiting")
             c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid,"system","已请求人工客服。" if brand=="xmodel" else "Human support requested."))
-        c.execute("INSERT INTO notification_queue(brand,conversation,due) VALUES (?,?,?)",(brand,cid,int(time.time())))
+        c.execute("INSERT INTO notification_queue(brand,conversation,due,context) VALUES (?,?,?,?)",(brand,cid,int(time.time()),question[:500]))
 
 class ModeChange(BaseModel):
     mode: Literal["ai","waiting","human","closed"]
