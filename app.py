@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Request
 from pydantic import BaseModel, Field
 from typing import Literal
 
-from whatsapp import notify
+from notifier import notify
 from ai_support import answer
 
 app = FastAPI(title="DW8 ChatBridge", docs_url=None, redoc_url=None, openapi_url=None)
@@ -28,6 +28,7 @@ def db():
         conn.execute("CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation,id)")
         conn.execute("CREATE TABLE IF NOT EXISTS notification_queue (id INTEGER PRIMARY KEY, brand TEXT NOT NULL, conversation TEXT NOT NULL REFERENCES conversations(id), attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending')")
         conn.execute("CREATE TABLE IF NOT EXISTS operator_audit (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, previous_mode TEXT NOT NULL, new_mode TEXT NOT NULL, created_at INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS operator_commands (id TEXT PRIMARY KEY)")
         yield conn
         conn.commit()
     finally:
@@ -106,6 +107,41 @@ def set_mode(c, cid, value, actor=None, action="mode_change"):
     if actor:
         c.execute("INSERT INTO operator_audit(conversation,actor,action,previous_mode,new_mode,created_at) VALUES (?,?,?,?,?,?)",(cid,actor,action,previous,value,int(time.time())))
     c.execute("INSERT INTO chat_modes VALUES (?,?,1) ON CONFLICT(conversation) DO UPDATE SET mode=excluded.mode,revision=chat_modes.revision+1", (cid,value))
+
+def apply_operator_command(c, body, update_id, actor):
+    """Apply one operator command, whichever chat channel delivered it.
+
+    Returns True only when a command for a live conversation was applied.
+    update_id is the channel's own message/update id, recorded so a redelivered
+    webhook cannot post the same operator reply twice.
+    """
+    if not update_id or not body:
+        return False
+    body = body.strip()
+    command = re.fullmatch(r"(takeover|ai|close)\s+([0-9a-f]{32})", body, re.I)
+    if command:
+        action, cid = command.group(1).lower(), command.group(2).lower()
+        if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+            return False
+        if not c.execute("INSERT OR IGNORE INTO operator_commands VALUES (?)", (update_id,)).rowcount:
+            return False
+        set_mode(c, cid, {"takeover":"human","ai":"ai","close":"closed"}[action], actor, action)
+        return True
+    match = re.fullmatch(r"reply\s+([0-9a-f]{32})\s+(.+)", body, re.I | re.S)
+    if not match:
+        return False
+    cid, reply_body = match.group(1).lower(), match.group(2).strip()
+    if not 1 <= len(reply_body) <= 4000:
+        return False
+    if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+        return False
+    if mode(c, cid)[0] == "closed":
+        return False
+    if not c.execute("INSERT OR IGNORE INTO operator_commands VALUES (?)", (update_id,)).rowcount:
+        return False
+    set_mode(c, cid, "human", actor, "reply")
+    c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
+    return True
 
 def respond(brand, cid, message_id, question):
     with db() as c:
@@ -227,7 +263,6 @@ async def whatsapp_reply(request: Request):
     if payload.get("object") != "whatsapp_business_account":
         return {"ok": True}
     with db() as c:
-        c.execute("CREATE TABLE IF NOT EXISTS wa_received (id TEXT PRIMARY KEY)")
         c.execute("BEGIN IMMEDIATE")
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
@@ -239,31 +274,43 @@ async def whatsapp_reply(request: Request):
                 for msg in value.get("messages", []):
                     if msg.get("from") != operator or msg.get("type") != "text":
                         continue
-                    mid = msg.get("id")
-                    body = msg.get("text", {}).get("body", "")
-                    command = re.fullmatch(r"(takeover|ai|close)\s+([0-9a-f]{32})", body.strip(), re.I)
-                    if mid and command:
-                        action, cid = command.group(1).lower(), command.group(2).lower()
-                        if c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
-                            if c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,)).rowcount:
-                                set_mode(c,cid,{"takeover":"human","ai":"ai","close":"closed"}[action],"whatsapp",action)
-                        continue
-                    match = re.fullmatch(r"reply\s+([0-9a-f]{32})\s+(.+)", body.strip(), re.I | re.S)
-                    if not mid or not match:
-                        continue
-                    cid, reply_body = match.group(1).lower(), match.group(2).strip()
-                    if not 1 <= len(reply_body) <= 4000:
-                        continue
-                    if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
-                        continue
-                    if mode(c,cid)[0] == "closed":
-                        continue
-                    inserted = c.execute("INSERT OR IGNORE INTO wa_received VALUES (?)", (mid,))
-                    if inserted.rowcount:
-                        set_mode(c,cid,"human","whatsapp","reply")
-                        c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
+                    apply_operator_command(c, msg.get("text", {}).get("body", ""), msg.get("id"), "whatsapp")
     return {"ok": True}
 
+
+@app.post("/webhooks/telegram")
+async def telegram_update(request: Request):
+    """Operator commands from the Telegram chat.
+
+    Telegram is called with a secret token header on every update; the chat id
+    check keeps anyone who finds the bot from issuing commands. Same commands
+    as WhatsApp: reply/takeover/ai/close followed by the conversation id.
+    """
+    secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    operator = os.getenv("TELEGRAM_OPERATOR_CHAT_ID", "").strip()
+    if not all((secret, operator)):
+        raise HTTPException(503, "Not configured")
+    if not hmac.compare_digest(digest(secret), digest(request.headers.get("X-Telegram-Bot-Api-Secret-Token", ""))):
+        raise HTTPException(403, "Invalid secret")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw)+len(chunk) > 1048576:
+            raise HTTPException(413, "Payload too large")
+        raw.extend(chunk)
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise HTTPException(400, "Invalid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Invalid payload")
+    msg = payload.get("message") or {}
+    if not isinstance(msg, dict) or str(msg.get("chat", {}).get("id", "")) != operator:
+        return {"ok": True}
+    text = msg.get("text", "") if isinstance(msg.get("text"), str) else ""
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        apply_operator_command(c, text, str(payload.get("update_id", "")), "telegram")
+    return {"ok": True}
 
 def require_operator(token):
     expected = os.getenv("CHATBRIDGE_OPERATOR_TOKEN","")
