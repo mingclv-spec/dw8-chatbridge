@@ -34,6 +34,7 @@ def db():
             pass
         conn.execute("CREATE TABLE IF NOT EXISTS operator_audit (id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, previous_mode TEXT NOT NULL, new_mode TEXT NOT NULL, created_at INTEGER NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS operator_commands (id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE IF NOT EXISTS telegram_alerts (message_id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, created INTEGER NOT NULL)")
         yield conn
         conn.commit()
     finally:
@@ -113,6 +114,30 @@ def set_mode(c, cid, value, actor=None, action="mode_change"):
         c.execute("INSERT INTO operator_audit(conversation,actor,action,previous_mode,new_mode,created_at) VALUES (?,?,?,?,?,?)",(cid,actor,action,previous,value,int(time.time())))
     c.execute("INSERT INTO chat_modes VALUES (?,?,1) ON CONFLICT(conversation) DO UPDATE SET mode=excluded.mode,revision=chat_modes.revision+1", (cid,value))
 
+def apply_mode_command(c, cid, action, update_id, actor):
+    """takeover/ai/close for a known conversation."""
+    if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+        return False
+    if not c.execute("INSERT OR IGNORE INTO operator_commands VALUES (?)", (update_id,)).rowcount:
+        return False
+    set_mode(c, cid, {"takeover":"human","ai":"ai","close":"closed"}[action], actor, action)
+    return True
+
+def apply_reply(c, cid, body, update_id, actor):
+    """Post an operator answer to a known conversation."""
+    body = (body or "").strip()
+    if not 1 <= len(body) <= 4000:
+        return False
+    if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+        return False
+    if mode(c, cid)[0] == "closed":
+        return False
+    if not c.execute("INSERT OR IGNORE INTO operator_commands VALUES (?)", (update_id,)).rowcount:
+        return False
+    set_mode(c, cid, "human", actor, "reply")
+    c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", body))
+    return True
+
 def apply_operator_command(c, body, update_id, actor):
     """Apply one operator command, whichever chat channel delivered it.
 
@@ -125,28 +150,24 @@ def apply_operator_command(c, body, update_id, actor):
     body = body.strip()
     command = re.fullmatch(r"(takeover|ai|close)\s+([0-9a-f]{32})", body, re.I)
     if command:
-        action, cid = command.group(1).lower(), command.group(2).lower()
-        if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
-            return False
-        if not c.execute("INSERT OR IGNORE INTO operator_commands VALUES (?)", (update_id,)).rowcount:
-            return False
-        set_mode(c, cid, {"takeover":"human","ai":"ai","close":"closed"}[action], actor, action)
-        return True
+        return apply_mode_command(c, command.group(2).lower(), command.group(1).lower(), update_id, actor)
     match = re.fullmatch(r"reply\s+([0-9a-f]{32})\s+(.+)", body, re.I | re.S)
     if not match:
         return False
-    cid, reply_body = match.group(1).lower(), match.group(2).strip()
-    if not 1 <= len(reply_body) <= 4000:
-        return False
-    if not c.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
-        return False
-    if mode(c, cid)[0] == "closed":
-        return False
-    if not c.execute("INSERT OR IGNORE INTO operator_commands VALUES (?)", (update_id,)).rowcount:
-        return False
-    set_mode(c, cid, "human", actor, "reply")
-    c.execute("INSERT INTO messages(conversation,sender,body) VALUES (?,?,?)", (cid, "operator", reply_body))
-    return True
+    return apply_reply(c, match.group(1).lower(), match.group(2), update_id, actor)
+
+def apply_quoted_telegram(c, cid, body, update_id, actor):
+    """Apply a message the operator sent as a reply to an alert.
+
+    Telegram hands back the quoted message, which we stored when the alert went
+    out, so the whole text is the answer — no conversation id to type. The four
+    command words still work, so a quoted "takeover" takes over.
+    """
+    body = (body or "").strip()
+    command = re.fullmatch(r"(takeover|ai|close)", body, re.I)
+    if command:
+        return apply_mode_command(c, cid, command.group(1).lower(), update_id, actor)
+    return apply_reply(c, cid, body, update_id, actor)
 
 def respond(brand, cid, message_id, question):
     with db() as c:
@@ -312,10 +333,20 @@ async def telegram_update(request: Request):
     if not isinstance(msg, dict) or str(msg.get("chat", {}).get("id", "")) != operator:
         return {"ok": True}
     text = msg.get("text", "") if isinstance(msg.get("text"), str) else ""
+    update_id = str(payload.get("update_id", ""))
+    quoted = msg.get("reply_to_message") or {}
+    quoted_id = str(quoted.get("message_id", "")) if isinstance(quoted, dict) else ""
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        apply_operator_command(c, text, str(payload.get("update_id", "")), "telegram")
-    return {"ok": True}
+        target = None
+        if quoted_id.isdigit():
+            row = c.execute("SELECT conversation FROM telegram_alerts WHERE message_id=?", (int(quoted_id),)).fetchone()
+            target = row[0] if row else None
+        if target:
+            applied = apply_quoted_telegram(c, target, text, update_id, "telegram")
+        else:
+            applied = apply_operator_command(c, text, update_id, "telegram")
+    return {"ok": True, "applied": bool(applied)}
 
 def require_operator(token):
     expected = os.getenv("CHATBRIDGE_OPERATOR_TOKEN","")

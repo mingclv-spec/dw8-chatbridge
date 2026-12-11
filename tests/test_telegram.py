@@ -9,13 +9,14 @@ class TelegramTests(unittest.TestCase):
     def test_notify(self):
         from telegram import notify
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "-1001234"}), patch("telegram.httpx.post") as post:
-            post.return_value = Mock(is_success=True)
+            post.return_value = Mock(is_success=True, json=Mock(return_value={"result": {"message_id": 77}}))
             self.assertTrue(notify("xmodel", "3f9a" + "0" * 28))
             self.assertIn("api.telegram.org/bot123:abc/sendMessage", post.call_args.args[0])
             sent = post.call_args.kwargs["json"]
             self.assertEqual(sent["chat_id"], "-1001234")
             self.assertIn("xmodel", sent["text"])
             self.assertIn("reply 3f9a", sent["text"])
+            self.assertIn("Reply to this message", sent["text"])
             self.assertNotIn("Customer:", sent["text"])
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_OPERATOR_CHAT_ID": "12345"}), patch("telegram.httpx.post") as post:
             post.return_value = Mock(is_success=True)
@@ -72,6 +73,35 @@ class TelegramTests(unittest.TestCase):
             self.assertEqual(client.get("/v1/conversations/" + cid + "/mode", headers={"X-Chat-Token": session["token"]}).json()["mode"], "human")
             audit = client.get("/v1/operator/" + cid + "/audit", headers={"X-Operator-Token": ""})
             self.assertEqual(audit.status_code, 403)
+
+    def test_quoted_reply_needs_no_conversation_id(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "CHATBRIDGE_DB": tmp + "/test.db",
+            "TELEGRAM_WEBHOOK_SECRET": "hook-secret",
+            "TELEGRAM_OPERATOR_CHAT_ID": "-1001234",
+        }):
+            client = TestClient(app)
+            session = client.post("/v1/conversations", json={"brand": "xmodel"}).json()
+            cid = session["id"]
+            con = __import__("sqlite3").connect(tmp + "/test.db")
+            con.execute("insert into telegram_alerts(message_id,conversation,created) values (500,?,0)", (cid,))
+            con.commit()
+            def send(update_id, text, quoted=None):
+                msg = {"chat": {"id": -1001234}, "text": text}
+                if quoted is not None:
+                    msg["reply_to_message"] = {"message_id": quoted}
+                return client.post("/webhooks/telegram", json={"update_id": update_id, "message": msg},
+                                   headers={"X-Telegram-Bot-Api-Secret-Token": "hook-secret"})
+            # Quoting the alert: the whole text is the answer, no id typed.
+            self.assertTrue(send(20, "你好，我帮您看看", 500).json()["applied"])
+            self.assertFalse(send(20, "你好，我帮您看看", 500).json()["applied"])
+            # Command words still work when quoted.
+            self.assertTrue(send(21, "takeover", 500).json()["applied"])
+            # Quoting an unrelated message falls back to the typed forms.
+            self.assertFalse(send(22, "随便说点什么", 999).json()["applied"])
+            rows = client.get("/v1/conversations/" + cid + "/messages", headers={"X-Chat-Token": session["token"]}).json()
+            self.assertEqual([(r["sender"], r["body"]) for r in rows], [("operator", "你好，我帮您看看")])
+            self.assertEqual(client.get("/v1/conversations/" + cid + "/mode", headers={"X-Chat-Token": session["token"]}).json()["mode"], "human")
 
     def test_queue_carries_the_customer_line(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CHATBRIDGE_DB": tmp + "/test.db"}), patch("app.answer", return_value=None), patch("app.notify"):
