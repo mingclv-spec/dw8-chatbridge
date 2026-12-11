@@ -37,6 +37,9 @@ def process_one(now=None, deliver=notify):
 
 if __name__=="__main__":
     logging.basicConfig(level=logging.INFO)
+    # httpx logs the full request URL at INFO, and Telegram puts the bot token
+    # in the path. Keep our own log lines, drop httpx's.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     while True:
         try:
             if not process_one():
