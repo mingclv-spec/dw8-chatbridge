@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
-from app import app
+from app import app, db
 
 class TelegramTests(unittest.TestCase):
     def test_notify(self):
@@ -83,9 +83,8 @@ class TelegramTests(unittest.TestCase):
             client = TestClient(app)
             session = client.post("/v1/conversations", json={"brand": "xmodel"}).json()
             cid = session["id"]
-            con = __import__("sqlite3").connect(tmp + "/test.db")
-            con.execute("insert into telegram_alerts(message_id,conversation,created) values (500,?,0)", (cid,))
-            con.commit()
+            with db() as con:
+                con.execute("insert into telegram_alerts(message_id,conversation,created) values (500,?,0)", (cid,))
             def send(update_id, text, quoted=None):
                 msg = {"chat": {"id": -1001234}, "text": text}
                 if quoted is not None:
@@ -108,8 +107,8 @@ class TelegramTests(unittest.TestCase):
             client = TestClient(app)
             session = client.post("/v1/conversations", json={"brand": "xmodel"}).json()
             client.post("/v1/conversations/" + session["id"] + "/messages", json={"body": "我要找人工客服"}, headers={"X-Chat-Token": session["token"]})
-            con = __import__("sqlite3").connect(tmp + "/test.db")
-            self.assertEqual([r[0] for r in con.execute("select context from notification_queue")], ["我要找人工客服"])
+            with db() as con:
+                self.assertEqual([r[0] for r in con.execute("select context from notification_queue")], ["我要找人工客服"])
 
     def test_unconfigured(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CHATBRIDGE_DB": tmp + "/test.db"}, clear=False):
