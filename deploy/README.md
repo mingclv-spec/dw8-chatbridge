@@ -13,3 +13,28 @@ Do not modify UltraAI, XModel, existing tunnel routes or production databases. R
 
 ## Rollback
 Stop only chatbridge-worker.service and chatbridge.service. Disable them if enabled. Remove only the newly added ChatBridge tunnel hostname if one was created. Preserve the database and logs. For database restore, stop both services, take a fresh backup, verify selected backup integrity, preserve the current database and any WAL/SHM files, then restore the verified backup with owner approval. Never restore over a running database. For code rollback use a reviewed known-good commit and reinstall dependencies; verify schema compatibility before restarting. Do not reset unrelated repositories or services.
+
+## Check Telegram inbound delivery
+
+Run from the repository root with the same environment as the ChatBridge API.
+Use the service environment file through systemd. Keep credentials out of command arguments and shell history.
+
+    .venv/bin/python deploy/telegram_webhook.py
+
+The check exits nonzero on failure. It never changes Telegram registration.
+An empty URL stops webhook delivery even when outgoing alerts still work.
+Before recovery, confirm that this bot belongs to ChatBridge, that no polling
+consumer needs it, and that the shared service owner approves the change.
+Only then run the following command.
+
+    .venv/bin/python deploy/telegram_webhook.py --restore-missing
+
+This verifies endpoint authentication, registers only an empty URL, retains
+pending updates and reads back the registration. A different destination
+requires investigation. A successful check cannot prove the secret stored
+by Telegram or recover previously consumed updates.
+
+For acceptance, open two test chats, trigger handoff, reply to each Telegram
+alert and check that each answer appears only in the matching window without
+reloading. Reply again, refresh, and verify ordered history without duplicates.
+Recheck registration after a few minutes to catch competing bot consumers.
