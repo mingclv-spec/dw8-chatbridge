@@ -342,6 +342,28 @@ async def telegram_update(request: Request):
         if quoted_id.isdigit():
             row = c.execute("SELECT conversation FROM telegram_alerts WHERE message_id=?", (int(quoted_id),)).fetchone()
             target = row[0] if row else None
+        if not target and isinstance(quoted, dict):
+            # Recover only from an original alert authored by our own bot.
+            bot_id = os.getenv("TELEGRAM_BOT_TOKEN", "").strip().partition(":")[0]
+            author = quoted.get("from") or {}
+            quoted_chat = quoted.get("chat") or {}
+            alert = quoted.get("text")
+            if (bot_id.isdigit() and isinstance(author, dict)
+                    and author.get("is_bot") is True
+                    and str(author.get("id", "")) == bot_id
+                    and isinstance(quoted_chat, dict)
+                    and str(quoted_chat.get("id", "")) == operator
+                    and not any(k in quoted for k in ("forward_origin", "forward_date", "forward_from", "forward_from_chat"))
+                    and isinstance(alert, str)):
+                match = re.fullmatch(
+                    r"Customer support requested - ([a-zA-Z0-9_-]+)\n"
+                    r"(?:Customer: [^\n]*\n)?Conversation: ([0-9a-f]{32})\n"
+                    r"Reply to this message to answer the customer\.\n"
+                    r"Or type: reply \2 <your message>", alert)
+                if match:
+                    brand, cid = match.groups()
+                    if c.execute("SELECT 1 FROM conversations WHERE id=? AND brand=?", (cid, brand)).fetchone():
+                        target = cid
         if target:
             applied = apply_quoted_telegram(c, target, text, update_id, "telegram")
         else:
